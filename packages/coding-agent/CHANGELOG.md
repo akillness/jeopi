@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [16.7.15] - 2026-12-02
+
 ### Fixed
 
 - Fixed Discord input media not reaching the agent in both `jeopi messenger run` and `/discord live` by adding an SSRF-safe Discord media preparation pipeline (`messenger/media.ts`) that works even without `artifactDir` — delivering raster images as multimodal `ImageContent[]`, inlining small UTF-8 text/code attachments (up to 64 KiB/file, 128 KiB total), surfacing metadata for other attachments/voice messages/embeds/stickers, and including 1-hop replied (`referenced_message` with REST fallback) and forwarded (`message_snapshots`) text and media with partial per-item failure degradation.
