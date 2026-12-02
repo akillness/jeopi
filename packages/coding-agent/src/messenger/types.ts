@@ -1,5 +1,54 @@
 export type MessengerPlatform = "discord" | "telegram" | "slack";
 
+export interface MessengerAttachment {
+	url: string;
+	proxyUrl?: string;
+	filename: string;
+	size: number;
+	contentType?: string;
+	width?: number;
+	height?: number;
+	description?: string;
+	durationSecs?: number;
+	isVoiceMessage?: boolean;
+}
+
+export interface MessengerEmbedMedia {
+	url?: string;
+	proxyUrl?: string;
+	width?: number;
+	height?: number;
+}
+
+export interface MessengerEmbed {
+	type?: string;
+	title?: string;
+	description?: string;
+	url?: string;
+	author?: string;
+	image?: MessengerEmbedMedia;
+	thumbnail?: MessengerEmbedMedia;
+	video?: MessengerEmbedMedia;
+}
+
+export type MessengerStickerFormat = "png" | "apng" | "lottie" | "gif" | "unknown";
+
+export interface MessengerSticker {
+	id: string;
+	name: string;
+	format: MessengerStickerFormat;
+	url?: string;
+}
+
+export interface MessengerMediaContext {
+	authorId?: string;
+	authorName?: string;
+	text?: string;
+	attachments?: MessengerAttachment[];
+	embeds?: MessengerEmbed[];
+	stickers?: MessengerSticker[];
+}
+
 export interface MessengerMessage {
 	platform: MessengerPlatform;
 	accountId: string;
@@ -11,7 +60,27 @@ export interface MessengerMessage {
 	parentChannelId?: string;
 	direct: boolean;
 	mentioned: boolean;
-	attachments?: { url: string; filename: string; size: number }[];
+	attachments?: MessengerAttachment[];
+	embeds?: MessengerEmbed[];
+	stickers?: MessengerSticker[];
+	/** Replied-to message context (1-hop, e.g. Discord referenced_message). */
+	replyTo?: MessengerMediaContext;
+	/** Forwarded message snapshots (e.g. Discord message_snapshots). */
+	forwarded?: MessengerMediaContext[];
+}
+
+export function hasMessengerMediaContext(context: MessengerMediaContext | undefined): boolean {
+	if (!context) return false;
+	return Boolean(
+		context.text?.trim() || context.attachments?.length || context.embeds?.length || context.stickers?.length,
+	);
+}
+
+export function hasMessengerMedia(message: MessengerMessage): boolean {
+	if (message.attachments?.length || message.embeds?.length || message.stickers?.length) return true;
+	if (hasMessengerMediaContext(message.replyTo)) return true;
+	if (message.forwarded?.some(hasMessengerMediaContext)) return true;
+	return false;
 }
 
 /** Report a short, human-readable description of the work in progress. */

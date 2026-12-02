@@ -80,17 +80,61 @@ export async function downloadMessengerAttachments(
 			void reader.cancel().catch(() => {});
 		}
 		if (size !== attachment.size) throw new Error("Attachment size mismatch");
-		const safeName =
-			path
-				.basename(attachment.filename)
-				.replace(/[^a-zA-Z0-9._-]/gu, "_")
-				.slice(0, 100) || "attachment";
-		const id = new Bun.CryptoHasher("sha256").update(message.messageId).digest("hex");
-		const file = path.join(directory, `input-${id}-${index}-${safeName}`);
-		await fs.writeFile(file, Buffer.concat(chunks), { flag: "wx", mode: 0o600 });
+		const file = await stageMessengerInputFile(
+			directory,
+			message.messageId,
+			index,
+			attachment.filename,
+			Buffer.concat(chunks),
+		);
 		paths.push(file);
 	}
 	return paths;
+}
+
+export async function stageMessengerInputFile(
+	directory: string,
+	messageId: string,
+	index: number,
+	filename: string,
+	bytes: Uint8Array,
+): Promise<string> {
+	const safeName =
+		path
+			.basename(filename)
+			.replace(/[^a-zA-Z0-9._-]/gu, "_")
+			.slice(0, 100) || "attachment";
+	const id = new Bun.CryptoHasher("sha256").update(messageId).digest("hex");
+	const baseFile = path.join(directory, `input-${id}-${index}-${safeName}`);
+	try {
+		await fs.writeFile(baseFile, bytes, { flag: "wx", mode: 0o600 });
+		return baseFile;
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error;
+	}
+	try {
+		const stat = await fs.lstat(baseFile);
+		if (stat.isFile() && !stat.isSymbolicLink() && stat.size === bytes.byteLength) {
+			const existing = await fs.readFile(baseFile);
+			if (Buffer.compare(existing, bytes) === 0) return baseFile;
+		}
+	} catch {
+		// Fall through to unique suffix generation.
+	}
+	for (let suffix = 1; suffix <= 20; suffix++) {
+		const candidate = path.join(directory, `input-${id}-${index}-${suffix}-${safeName}`);
+		try {
+			await fs.writeFile(candidate, bytes, { flag: "wx", mode: 0o600 });
+			return candidate;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException)?.code !== "EEXIST") throw error;
+		}
+	}
+	throw new Error("Could not allocate unique staged attachment path");
+}
+
+export function renderMessengerArtifactPrompt(directory: string, inputs: string[]): string {
+	return prompt.render(artifactPrompt, { directory, inputs: inputs.join(", ") });
 }
 
 export async function messengerArtifactPrompt(
@@ -104,7 +148,7 @@ export async function messengerArtifactPrompt(
 	}
 	const directory = await prepareMessengerArtifactDirectory(root, message);
 	const inputs = await downloadMessengerAttachments(directory, message, signal);
-	return prompt.render(artifactPrompt, { directory, inputs: inputs.join(", ") });
+	return renderMessengerArtifactPrompt(directory, inputs);
 }
 
 export async function readMessengerArtifacts(

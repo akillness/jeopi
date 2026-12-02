@@ -7,7 +7,7 @@ import type {
 	MessengerMessage,
 	MessengerReply,
 } from "./types";
-import { MessengerFatalError } from "./types";
+import { hasMessengerMedia, MessengerFatalError } from "./types";
 
 const MAX_MESSAGE_LENGTH = 32_000;
 const MAX_QUEUED_MESSAGES = 100;
@@ -210,8 +210,7 @@ export function isMessengerMessageAllowed(message: MessengerMessage, config: Mes
 			message.channelId &&
 			message.senderId &&
 			message.messageId &&
-			(message.text.trim() ||
-				(message.platform === "discord" && config.platforms.discord?.artifactDir && message.attachments?.length)) &&
+			(message.text.trim() || (message.platform === "discord" && hasMessengerMedia(message))) &&
 			message.text.length <= MAX_MESSAGE_LENGTH &&
 			platform.allowedUserIds.includes(message.senderId) &&
 			(!platform.allowedChannelIds ||

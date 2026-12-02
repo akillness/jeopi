@@ -1,6 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { Model } from "jeopi-ai";
+import type { ImageContent, Model } from "jeopi-ai";
 import { isEnoent } from "jeopi-utils";
 import type { ModelRegistry } from "../config/model-registry";
 import { Settings } from "../config/settings";
@@ -11,8 +11,8 @@ import type { AuthStorage } from "../session/auth-storage";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
 import { SessionManager } from "../session/session-manager";
 import { createMessengerActivityTracker } from "./activity";
-import { messengerArtifactPrompt } from "./artifacts";
 import { messengerSessionRoute } from "./gateway";
+import { prepareDiscordMediaInput } from "./media";
 import { type MessengerConfig, MessengerFatalError, type MessengerReply } from "./types";
 
 const SUPPORTED_TOOLS: Record<string, true> = {
@@ -35,6 +35,7 @@ export interface MessengerSessionDependencies {
 	authStorage: AuthStorage;
 	modelRegistry: ModelRegistry;
 	model: Model;
+	fetch?: typeof fetch;
 }
 
 /** One Main session owns the SDK's process-global lifecycle until gateway shutdown. */
@@ -180,14 +181,26 @@ export function createMessengerSessionBridge(
 			if (closed || signal.aborted || runtimeFailed) throw new Error("Messenger session unavailable");
 			// Slash-looking text is ordinary user data, never an extension command or developer message.
 			let prompt = message.text;
+			let images: ImageContent[] | undefined;
 			const artifactRoot = message.platform === "discord" ? config.platforms.discord?.artifactDir : undefined;
 			if (message.platform === "discord") {
-				const guidance = await messengerArtifactPrompt(artifactRoot, message, signal);
-				if (guidance) prompt += `\n\n${guidance}`;
+				const prepared = await prepareDiscordMediaInput(
+					artifactRoot,
+					message,
+					signal,
+					dependencies?.fetch ? { fetchImpl: dependencies.fetch } : undefined,
+				);
+				if (prepared.contextPrompt) {
+					prompt = prompt ? `${prompt}\n\n${prepared.contextPrompt}` : prepared.contextPrompt;
+				}
+				if (prepared.images.length > 0) images = prepared.images;
 			}
 			// Turns are serialized, so every event until idle belongs to this request.
 			if (onActivity) unsubscribe = current.subscribe(createMessengerActivityTracker(onActivity));
-			const dispatched = await current.prompt(prompt, { expandPromptTemplates: false });
+			const dispatched = await current.prompt(prompt, {
+				expandPromptTemplates: false,
+				...(images ? { images } : {}),
+			});
 			await current.waitForIdle();
 			await current.sessionManager.flush();
 			if (!dispatched || closed || signal.aborted || runtimeFailed) throw new Error("Messenger request failed");

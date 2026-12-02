@@ -1,10 +1,10 @@
 import type { AssistantMessage, UserMessage } from "jeopi-ai";
 import type { InteractiveModeContext } from "../modes/types";
 import { createMessengerActivityTracker } from "./activity";
-import { messengerArtifactPrompt } from "./artifacts";
 import { loadMessengerConfig, validateMessengerEnvironment } from "./config";
 import { createDiscordAdapter, type DiscordTransportDeps } from "./discord";
 import { createMessengerGateway, isMessengerMessageAllowed, type MessengerGateway } from "./gateway";
+import { prepareDiscordMediaInput } from "./media";
 import type { MessengerAdapter, MessengerConfig, MessengerReply } from "./types";
 
 const DEFAULT_POLL_INTERVAL_MS = 250;
@@ -210,12 +210,13 @@ export function createLiveDiscordBridge(
 			if (capture.promptSeen && isCompetingMessage(event.message)) capture.conflicted = true;
 		});
 		try {
-			const guidance = await messengerArtifactPrompt(
+			const prepared = await prepareDiscordMediaInput(
 				scopedConfig.platforms.discord?.artifactDir,
 				message,
 				operationSignal,
+				dependencies.transport?.fetch ? { fetchImpl: dependencies.transport.fetch } : undefined,
 			);
-			if (guidance) promptText += `\n\n${guidance}`;
+			if (prepared.contextPrompt) promptText += `\n\n${prepared.contextPrompt}`;
 			capture.promptText = promptText;
 			if (
 				attachedSession.isStreaming ||
@@ -230,6 +231,7 @@ export function createLiveDiscordBridge(
 			const promptPromise = attachedSession.prompt(promptText, {
 				expandPromptTemplates: false,
 				attribution: "user",
+				...(prepared.images.length > 0 ? { images: prepared.images } : {}),
 			});
 			capture.dispatched = true;
 			const dispatched = await awaitWithAbort(promptPromise, operationSignal);

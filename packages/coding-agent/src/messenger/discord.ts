@@ -1,8 +1,258 @@
 import { isRecord, logger } from "jeopi-utils";
 import { readMessengerArtifacts } from "./artifacts";
 import { MessengerHttpError, messengerFetchJson } from "./http";
-import type { MessengerAdapter, MessengerMessage, MessengerPlatformConfig, MessengerTransportDeps } from "./types";
+import type {
+	MessengerAdapter,
+	MessengerAttachment,
+	MessengerEmbed,
+	MessengerEmbedMedia,
+	MessengerMediaContext,
+	MessengerMessage,
+	MessengerPlatformConfig,
+	MessengerSticker,
+	MessengerStickerFormat,
+	MessengerTransportDeps,
+} from "./types";
+import { hasMessengerMediaContext } from "./types";
 
+const DISCORD_VOICE_MESSAGE_FLAG = 1 << 13;
+const MAX_QUOTED_TEXT_LENGTH = 4_000;
+const MAX_DESCRIPTION_LENGTH = 2_000;
+const DISCORD_SNOWFLAKE = /^\d+$/;
+
+function optionalTrimmedString(value: unknown, maxLength?: number): string | undefined {
+	if (typeof value !== "string") return undefined;
+	const trimmed = value.trim();
+	if (!trimmed) return undefined;
+	if (maxLength && trimmed.length > maxLength) return `${trimmed.slice(0, maxLength)}… (truncated)`;
+	return trimmed;
+}
+
+function optionalPositiveInt(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : undefined;
+}
+
+function optionalNonNegativeNumber(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function extractDiscordAttachments(
+	rawAttachments: unknown,
+	parentIsVoiceMessage: boolean,
+): MessengerAttachment[] | undefined {
+	if (!Array.isArray(rawAttachments) || rawAttachments.length === 0) return undefined;
+	const attachments: MessengerAttachment[] = [];
+	for (const item of rawAttachments) {
+		if (!isRecord(item)) continue;
+		const url = optionalTrimmedString(item.url);
+		const filename = optionalTrimmedString(item.filename);
+		const size = optionalNonNegativeNumber(item.size);
+		if (!url || !filename || size === undefined) continue;
+		const proxyUrl = optionalTrimmedString(item.proxy_url);
+		const contentType = optionalTrimmedString(item.content_type);
+		const width = optionalPositiveInt(item.width);
+		const height = optionalPositiveInt(item.height);
+		const description = optionalTrimmedString(item.description, MAX_DESCRIPTION_LENGTH);
+		const durationSecs = optionalNonNegativeNumber(item.duration_secs);
+		const isVoiceMessage =
+			parentIsVoiceMessage ||
+			typeof item.waveform === "string" ||
+			(typeof item.flags === "number" && (item.flags & DISCORD_VOICE_MESSAGE_FLAG) !== 0);
+		attachments.push({
+			url,
+			...(proxyUrl ? { proxyUrl } : {}),
+			filename,
+			size,
+			...(contentType ? { contentType } : {}),
+			...(width !== undefined ? { width } : {}),
+			...(height !== undefined ? { height } : {}),
+			...(description ? { description } : {}),
+			...(durationSecs !== undefined ? { durationSecs } : {}),
+			...(isVoiceMessage ? { isVoiceMessage: true } : {}),
+		});
+	}
+	return attachments.length > 0 ? attachments : undefined;
+}
+
+function extractDiscordEmbedMedia(rawMedia: unknown): MessengerEmbedMedia | undefined {
+	if (!isRecord(rawMedia)) return undefined;
+	const url = optionalTrimmedString(rawMedia.url);
+	const proxyUrl = optionalTrimmedString(rawMedia.proxy_url);
+	if (!url && !proxyUrl) return undefined;
+	const width = optionalPositiveInt(rawMedia.width);
+	const height = optionalPositiveInt(rawMedia.height);
+	return {
+		...(url ? { url } : {}),
+		...(proxyUrl ? { proxyUrl } : {}),
+		...(width !== undefined ? { width } : {}),
+		...(height !== undefined ? { height } : {}),
+	};
+}
+
+function extractDiscordEmbeds(rawEmbeds: unknown): MessengerEmbed[] | undefined {
+	if (!Array.isArray(rawEmbeds) || rawEmbeds.length === 0) return undefined;
+	const embeds: MessengerEmbed[] = [];
+	for (const item of rawEmbeds) {
+		if (!isRecord(item)) continue;
+		const type = optionalTrimmedString(item.type);
+		const title = optionalTrimmedString(item.title, MAX_DESCRIPTION_LENGTH);
+		const description = optionalTrimmedString(item.description, MAX_QUOTED_TEXT_LENGTH);
+		const url = optionalTrimmedString(item.url);
+		const author = isRecord(item.author) ? optionalTrimmedString(item.author.name, 200) : undefined;
+		const image = extractDiscordEmbedMedia(item.image);
+		const thumbnail = extractDiscordEmbedMedia(item.thumbnail);
+		const video = extractDiscordEmbedMedia(item.video);
+		if (!title && !description && !url && !image && !thumbnail && !video) continue;
+		embeds.push({
+			...(type ? { type } : {}),
+			...(title ? { title } : {}),
+			...(description ? { description } : {}),
+			...(url ? { url } : {}),
+			...(author ? { author } : {}),
+			...(image ? { image } : {}),
+			...(thumbnail ? { thumbnail } : {}),
+			...(video ? { video } : {}),
+		});
+	}
+	return embeds.length > 0 ? embeds : undefined;
+}
+
+function mapDiscordStickerFormat(formatType: unknown): MessengerStickerFormat {
+	switch (formatType) {
+		case 1:
+			return "png";
+		case 2:
+			return "apng";
+		case 3:
+			return "lottie";
+		case 4:
+			return "gif";
+		default:
+			return "unknown";
+	}
+}
+
+function extractDiscordStickers(rawStickers: unknown): MessengerSticker[] | undefined {
+	if (!Array.isArray(rawStickers) || rawStickers.length === 0) return undefined;
+	const stickers: MessengerSticker[] = [];
+	for (const item of rawStickers) {
+		if (!isRecord(item)) continue;
+		const id = optionalTrimmedString(item.id);
+		const name = optionalTrimmedString(item.name, 200);
+		if (!id || !name) continue;
+		const format = mapDiscordStickerFormat(item.format_type);
+		let url: string | undefined;
+		if (DISCORD_SNOWFLAKE.test(id)) {
+			if (format === "png" || format === "apng") {
+				url = `https://media.discordapp.net/stickers/${id}.png`;
+			} else if (format === "gif") {
+				url = `https://media.discordapp.net/stickers/${id}.gif`;
+			}
+		}
+		stickers.push({ id, name, format, ...(url ? { url } : {}) });
+	}
+	return stickers.length > 0 ? stickers : undefined;
+}
+
+function extractDiscordMediaContext(rawMessage: unknown): MessengerMediaContext | undefined {
+	if (!isRecord(rawMessage)) return undefined;
+	const isVoiceMessage = typeof rawMessage.flags === "number" && (rawMessage.flags & DISCORD_VOICE_MESSAGE_FLAG) !== 0;
+	const authorId = isRecord(rawMessage.author) ? optionalTrimmedString(rawMessage.author.id) : undefined;
+	const authorName = isRecord(rawMessage.author)
+		? (optionalTrimmedString(rawMessage.author.global_name, 200) ??
+			optionalTrimmedString(rawMessage.author.username, 200))
+		: undefined;
+	const text = optionalTrimmedString(rawMessage.content, MAX_QUOTED_TEXT_LENGTH);
+	const attachments = extractDiscordAttachments(rawMessage.attachments, isVoiceMessage);
+	const embeds = extractDiscordEmbeds(rawMessage.embeds);
+	const stickers = extractDiscordStickers(rawMessage.sticker_items);
+	const context: MessengerMediaContext = {
+		...(authorId ? { authorId } : {}),
+		...(authorName ? { authorName } : {}),
+		...(text ? { text } : {}),
+		...(attachments ? { attachments } : {}),
+		...(embeds ? { embeds } : {}),
+		...(stickers ? { stickers } : {}),
+	};
+	return hasMessengerMediaContext(context) ? context : undefined;
+}
+
+function extractDiscordForwarded(rawSnapshots: unknown): MessengerMediaContext[] | undefined {
+	if (!Array.isArray(rawSnapshots) || rawSnapshots.length === 0) return undefined;
+	const forwarded: MessengerMediaContext[] = [];
+	for (const snapshot of rawSnapshots) {
+		if (!isRecord(snapshot) || !isRecord(snapshot.message)) continue;
+		const context = extractDiscordMediaContext(snapshot.message);
+		if (context) forwarded.push(context);
+	}
+	return forwarded.length > 0 ? forwarded : undefined;
+}
+
+function extractEmbeddedReferencedMessage(value: Record<string, unknown>): Record<string, unknown> | undefined {
+	if (value.type !== 19 || !isRecord(value.referenced_message)) return undefined;
+	if (isRecord(value.message_reference) && typeof value.message_reference.message_id === "string") {
+		if (value.referenced_message.id !== value.message_reference.message_id) return undefined;
+	}
+	return value.referenced_message;
+}
+
+function normalizeMessage(value: unknown, accountId: string): MessengerMessage | undefined {
+	if (!isRecord(value) || !isRecord(value.author)) return;
+	if (value.author.bot || value.webhook_id || value.author.id === accountId) return;
+	if (
+		typeof value.id !== "string" ||
+		!value.id ||
+		typeof value.channel_id !== "string" ||
+		!value.channel_id ||
+		typeof value.author.id !== "string" ||
+		!value.author.id ||
+		typeof value.content !== "string" ||
+		(value.type !== undefined && value.type !== 0 && value.type !== 19)
+	)
+		return;
+	const mentioned =
+		Array.isArray(value.mentions) && value.mentions.some(user => isRecord(user) && user.id === accountId);
+	const text = value.content.replaceAll(`<@${accountId}>`, "").replaceAll(`<@!${accountId}>`, "").trim();
+	const isVoiceMessage = typeof value.flags === "number" && (value.flags & DISCORD_VOICE_MESSAGE_FLAG) !== 0;
+	const attachments = extractDiscordAttachments(value.attachments, isVoiceMessage) ?? [];
+	const embeds = extractDiscordEmbeds(value.embeds);
+	const stickers = extractDiscordStickers(value.sticker_items);
+	const forwarded = extractDiscordForwarded(value.message_snapshots);
+	const embeddedReference = extractEmbeddedReferencedMessage(value);
+	const replyTo = extractDiscordMediaContext(embeddedReference);
+	const pendingReplyLookup =
+		value.type === 19 &&
+		isRecord(value.message_reference) &&
+		typeof value.message_reference.message_id === "string" &&
+		value.referenced_message === undefined &&
+		(value.guild_id === undefined || mentioned);
+	if (
+		!text &&
+		attachments.length === 0 &&
+		!embeds?.length &&
+		!stickers?.length &&
+		!forwarded?.length &&
+		!replyTo &&
+		!pendingReplyLookup
+	) {
+		return;
+	}
+	return {
+		platform: "discord",
+		accountId,
+		channelId: value.channel_id,
+		senderId: value.author.id,
+		messageId: value.id,
+		text,
+		direct: value.guild_id === undefined,
+		attachments,
+		...(embeds ? { embeds } : {}),
+		...(stickers ? { stickers } : {}),
+		...(replyTo ? { replyTo } : {}),
+		...(forwarded ? { forwarded } : {}),
+		mentioned,
+	};
+}
 // Protocol: https://docs.discord.com/developers/events/gateway
 // Close codes: https://docs.discord.com/developers/topics/opcodes-and-status-codes
 // REST messages: https://docs.discord.com/developers/resources/message#create-message
@@ -110,48 +360,6 @@ function clearSession(session: DiscordSession): void {
 	session.id = undefined;
 	session.url = undefined;
 	session.sequence = null;
-}
-
-function normalizeMessage(value: unknown, accountId: string): MessengerMessage | undefined {
-	if (!isRecord(value) || !isRecord(value.author)) return;
-	if (value.author.bot || value.webhook_id || value.author.id === accountId) return;
-	if (
-		typeof value.id !== "string" ||
-		!value.id ||
-		typeof value.channel_id !== "string" ||
-		!value.channel_id ||
-		typeof value.author.id !== "string" ||
-		!value.author.id ||
-		typeof value.content !== "string" ||
-		(!value.content.trim() && !(Array.isArray(value.attachments) && value.attachments.length > 0)) ||
-		(value.type !== undefined && value.type !== 0 && value.type !== 19)
-	)
-		return;
-	const mentioned =
-		Array.isArray(value.mentions) && value.mentions.some(user => isRecord(user) && user.id === accountId);
-	const text = value.content.replaceAll(`<@${accountId}>`, "").replaceAll(`<@!${accountId}>`, "").trim();
-	const attachments = Array.isArray(value.attachments)
-		? value.attachments.map(item =>
-				isRecord(item) &&
-				typeof item.url === "string" &&
-				typeof item.filename === "string" &&
-				typeof item.size === "number"
-					? { url: item.url, filename: item.filename, size: item.size }
-					: { url: "", filename: "", size: -1 },
-			)
-		: [];
-	if (!text && attachments.length === 0) return;
-	return {
-		platform: "discord",
-		accountId,
-		channelId: value.channel_id,
-		senderId: value.author.id,
-		messageId: value.id,
-		text,
-		direct: value.guild_id === undefined,
-		attachments,
-		mentioned,
-	};
 }
 
 function connectGateway(
@@ -399,14 +607,28 @@ export function createDiscordAdapter(
 							}
 						}
 					};
-					const isBotReply = async (value: unknown, channelId: string): Promise<boolean> => {
+					const needsReplyRestLookup = (value: unknown, channelId: string): boolean => {
 						if (!isRecord(value) || value.type !== 19 || !isRecord(value.message_reference)) return false;
+						const reference = value.message_reference;
+						return (
+							typeof reference.message_id === "string" &&
+							reference.message_id.length > 0 &&
+							(!reference.channel_id || reference.channel_id === channelId) &&
+							value.referenced_message === undefined
+						);
+					};
+					const resolveReferencedMessage = async (
+						value: unknown,
+						channelId: string,
+					): Promise<Record<string, unknown> | undefined> => {
+						if (!isRecord(value) || value.type !== 19 || !isRecord(value.message_reference)) return undefined;
 						const reference = value.message_reference;
 						if (
 							typeof reference.message_id !== "string" ||
+							!reference.message_id ||
 							(reference.channel_id && reference.channel_id !== channelId)
 						)
-							return false;
+							return undefined;
 						let original = value.referenced_message;
 						if (original === undefined) {
 							try {
@@ -415,16 +637,16 @@ export function createDiscordAdapter(
 								);
 							} catch {
 								if (!signal.aborted) logger.warn("Discord reply lookup failed");
-								return false;
+								return undefined;
 							}
 						}
-						return (
-							isRecord(original) &&
-							original.id === reference.message_id &&
-							isRecord(original.author) &&
-							original.author.id === accountId
-						);
+						if (!isRecord(original) || original.id !== reference.message_id) return undefined;
+						return original;
 					};
+					const isBotAuthor = (value: Record<string, unknown> | undefined): boolean =>
+						Boolean(value && isRecord(value.author) && value.author.id === accountId);
+					const isBotReply = async (value: unknown, channelId: string): Promise<boolean> =>
+						isBotAuthor(await resolveReferencedMessage(value, channelId));
 					const forward = (message: MessengerMessage): void => {
 						if (signal.aborted) return;
 						try {
@@ -434,16 +656,48 @@ export function createDiscordAdapter(
 						}
 					};
 					const classify = async (message: MessengerMessage, raw: unknown): Promise<void> => {
-						if (message.direct || !config.allowedUserIds.includes(message.senderId)) {
+						if (!config.allowedUserIds.includes(message.senderId)) {
 							forward(message);
 							return;
 						}
-						if (!message.mentioned && (await isBotReply(raw, message.channelId))) {
+						let referenced: Record<string, unknown> | undefined;
+						let referencedResolved = false;
+						const getReferenced = async (): Promise<Record<string, unknown> | undefined> => {
+							if (!referencedResolved) {
+								referencedResolved = true;
+								referenced = await resolveReferencedMessage(raw, message.channelId);
+							}
+							return referenced;
+						};
+						const attachReplyAndForward = async (finalMessage: MessengerMessage): Promise<void> => {
+							if (
+								!finalMessage.replyTo &&
+								isRecord(raw) &&
+								raw.type === 19 &&
+								(!config.allowedChannelIds ||
+									config.allowedChannelIds.includes(finalMessage.channelId) ||
+									(Boolean(finalMessage.parentChannelId) &&
+										config.allowedChannelIds.includes(finalMessage.parentChannelId!)))
+							) {
+								const replyTo = extractDiscordMediaContext(await getReferenced());
+								if (replyTo) finalMessage = { ...finalMessage, replyTo };
+							}
+							forward(finalMessage);
+						};
+						if (message.direct) {
+							await attachReplyAndForward(message);
+							return;
+						}
+						if (!message.mentioned && isRecord(raw) && raw.type === 19 && isBotAuthor(await getReferenced())) {
 							message = { ...message, mentioned: true };
 						}
 						const thread = createdThreads.get(message.channelId);
 						if (thread && thread.senderId === message.senderId) {
-							forward({ ...message, threadId: message.channelId, parentChannelId: thread.parentChannelId });
+							await attachReplyAndForward({
+								...message,
+								threadId: message.channelId,
+								parentChannelId: thread.parentChannelId,
+							});
 							return;
 						}
 						try {
@@ -458,7 +712,7 @@ export function createDiscordAdapter(
 									!config.allowedChannelIds.includes(message.channelId) &&
 									!config.allowedChannelIds.includes(channel.parent_id))
 							) {
-								forward(message);
+								await attachReplyAndForward(message);
 								return;
 							}
 							if (!message.mentioned && channel.owner_id !== accountId) {
@@ -490,7 +744,7 @@ export function createDiscordAdapter(
 									}
 									if (invoked) break;
 									if (history.length < 100) {
-										forward(message);
+										await attachReplyAndForward(message);
 										return;
 									}
 									const last = history[history.length - 1];
@@ -498,7 +752,11 @@ export function createDiscordAdapter(
 									before = last.id;
 								}
 							}
-							forward({ ...message, threadId: message.channelId, parentChannelId: channel.parent_id });
+							await attachReplyAndForward({
+								...message,
+								threadId: message.channelId,
+								parentChannelId: channel.parent_id,
+							});
 						} catch {
 							if (!signal.aborted) logger.warn("Discord thread lookup failed");
 						}
@@ -506,7 +764,13 @@ export function createDiscordAdapter(
 					};
 					const deliver = (message: MessengerMessage, raw: unknown): Promise<void> => {
 						if (signal.aborted) return Promise.resolve();
-						if (message.direct || !config.allowedUserIds.includes(message.senderId)) {
+						const allowedSender = config.allowedUserIds.includes(message.senderId);
+						const directReplyLookup =
+							message.direct &&
+							allowedSender &&
+							(!config.allowedChannelIds || config.allowedChannelIds.includes(message.channelId)) &&
+							needsReplyRestLookup(raw, message.channelId);
+						if ((message.direct && !directReplyLookup) || !allowedSender) {
 							forward(message);
 							return Promise.resolve();
 						}
